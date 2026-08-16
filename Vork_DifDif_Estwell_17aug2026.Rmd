@@ -1,0 +1,444 @@
+---
+title: "Näide: mõju hindamine registriandmetel - juurdekasvude vahe (Dif-dif)"
+author: "Andres Võrk"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Praktikumi eesmärk
+
+Selle praktikumi eesmärk on tutvustada juurdekasvude erinevuse (*difference-in-differences*, DiD) meetodit olukorras, kus meetmes osalemine varieerub (nn *staggered treatment*).
+Vaatame järjest tüüpilisi samme:
+
+1. sobitamist enne DiD analüüsi;
+2. lihtsat kahe fikseeritud efektiga mudelit (TWFE);
+3. tavapärast dünaamilist TWFE sündmuspõhine (*event-study*) mudelit;
+4. Sun–Abrahami hinnangut;
+5. Callaway–Sant'Anna rühma- ja ajaspetsiifilisi ATT hinnanguid.
+
+
+Pakettide installeerimine, kui neid ei ole
+
+```{r}
+packages <- c("dplyr", "ggplot2", "tableone", "MatchIt", "cobalt",
+              "panelView", "fixest", "did")
+
+install.packages(setdiff(packages, rownames(installed.packages())))
+
+```
+
+Paketid
+
+```{r packages}
+library(dplyr)
+library(ggplot2)
+library(tableone)
+library(MatchIt)
+library(cobalt)
+library(panelView)
+library(fixest)
+library(did)
+```
+
+
+## Andmed
+
+Eeldame, et failid `adulttraining.csv` ja `adulttraininglong.csv` asuvad Rmd-failiga samas kaustas.
+
+```{r data}
+df  <- read.csv("adulttraining.csv")
+dfl <- read.csv("adulttraininglong.csv")
+```
+
+
+```{r datanet, eval=FALSE, include=FALSE}
+#või 
+df <- read.csv(url("http://kodu.ut.ee/~avork/files/oppetoo/micro/adulttraining.csv"))
+dfl <- read.csv(url("http://kodu.ut.ee/~avork/files/oppetoo/micro/adulttraininglong.csv"))
+
+```
+
+Olulisemad tunnused:
+
+- `id` – inimese pseudo-ID;
+- `koolituses` – 1, kui inimene osales koolituses 2010. või 2011. aastal;
+- `koolitusaasta` – koolituse aasta (2010 või 2011), kontrollrühmal 0;
+- `palk` – aastane brutotulu tuhandetes eurodes;
+- `aasta` – vaatlusperiood 2008–2013;
+- `haridus`, `mees`, `eestlane`, `vanus`, `seisund` – taustatunnused;
+- `tootab2008`, `tootab2009`, ... – töötamise indikaatorid enne koolitust (palk >0);
+- `dpalk0809` – palga muutus 2008. ja 2009. aasta vahel.
+
+## Koolitus- ja kontrollrühma võrdlus enne sobitamist
+
+```{r balance-before}
+vars_cat <- c(
+  "haridus", "mees", "eestlane", "seisund",
+  "tootab2008", "tootab2009"
+)
+
+vars_cont <- c("palk2008", "palk2009", "dpalk0809", "vanus")
+
+tab1 <- CreateTableOne(
+  vars = c(vars_cat, vars_cont),
+  strata = "koolituses",
+  data = df,
+  factorVars = vars_cat,
+  test = TRUE
+)
+
+print(tab1, showAllLevels = TRUE, smd = TRUE)
+```
+
+`CreateTableOne()` teeb ühe käsuga rühmade kirjeldava võrdluse. Siin on kõige kasulikum vaadata standardiseeritud erinevusi (SMD), sest need näitavad, kui erinevad on koolitus- ja kontrollrühm enne mõju hindamist. Mida lähemal on SMD nullile, seda sarnasemad on rühmad vastava tunnuse järgi.
+
+DiD ei nõua, et rühmade tasemed oleksid enne koolitust identsed, kuid sobitamine aitab muuta võrdlusgrupi koolitusgrupiga sarnasemaks. Eriti oluline on tasakaalustada tunnuseid, mis võivad olla seotud nii koolitusele sattumise kui ka tulevase palgaga.
+
+## Keskmine palk enne ja pärast koolitust
+
+```{r wage-plot}
+dfl |>
+  group_by(koolituses, aasta) |>
+  summarise(palk = mean(palk), .groups = "drop") |>
+  ggplot(aes(x = aasta, y = palk, color = factor(koolituses))) +
+  geom_line() +
+  geom_point() +
+  geom_text(
+    aes(label = round(palk, 1)),
+    vjust = -1,
+    show.legend = FALSE
+  ) +
+  labs(
+    x = NULL,
+    y = "Tuh. eurod",
+    color = "Koolituses"
+  ) +
+  theme_light()
+```
+
+Jooniselt saab esimese visuaalse ettekujutuse, kas koolitus- ja kontrollrühma palgad liikusid enne koolitust sarnase trendiga ning kas pärast koolitust tekib rühmade vahele suurem erinevus. See ei ole veel põhjusliku mõju hinnang, sest rühmad võivad erineda ka muude tunnuste poolest.
+
+# 1. Sobitamine
+
+```{r matching}
+set.seed(12345)
+
+m_match <- matchit(
+  koolituses ~ haridus + mees + eestlane + vanus + palk2008 + dpalk0809,
+  data = df,
+  method = "nearest",
+  distance = "mahalanobis",
+  exact = ~ seisund + tootab2008 + tootab2009, #nende osas täpne sobitamine
+  ratio = 1, #1:1 sobitamine
+  replace = TRUE, #tagasipanekuga
+  estimand = "ATT"
+)
+
+summary(m_match)
+```
+
+### Intuitsioon: `matchit()`
+
+`matchit()` otsib igale koolituses osalenud inimesele võimalikult sarnase inimese kontrollrühmast. Kuna meie huvi on ATT ehk mõju koolituses osalenutele, ei püüa me luua kogu rahvastikku esindavat uut valimit. Püüame luua sellise kontrollrühma, mis näeks enne koolitust välja võimalikult sarnane nende inimestega, kes tegelikult koolitusele läksid.
+
+Siin kasutatakse Mahalanobise kaugust, mis mõõdab inimeste sarnasust mitme taustatunnuse põhjal korraga. `exact` nõuab, et paarilised oleksid täpselt samas tööturuseisundis ning sama töötamise staatusega 2008. ja 2009. aastal. `replace = TRUE` lubab sama head kontrollisikut kasutada mitme koolitusel osalenu võrdlusena; hilisemad kaalud arvestavad seda korduvkasutust.
+
+## Tasakaalu kontroll pärast sobitamist
+
+```{r matching-balance}
+bal.tab(
+  m_match,
+  un = TRUE,
+  thresholds = c(m = 0.1)
+)
+```
+
+### Intuitsioon: `bal.tab()`
+
+`bal.tab()` kontrollib, kas sobitamine tegi rühmad taustatunnuste järgi sarnasemaks. Kõige sagedamini vaatame standardiseeritud keskmiste erinevusi ning rusikareeglina peetakse absoluutset SMD väärtust alla 0,1 heaks tasakaaluks.
+
+Tasakaalu kontroll on oluline enne tulemuse mudeli hindamist. Kui pärast sobitamist jäävad koolitus- ja kontrollrühma vahel suured erinevused, siis ei ole mõistlik kohe DiD tulemust tõlgendada kui usaldusväärset põhjuslikku mõju hinnangut.
+
+## Sobitatud paneeli tegemine
+
+```{r matched-panel}
+df_matched_person <- match.data(m_match)
+
+matched_ids <- df_matched_person |>
+  select(id, weights)
+
+dfl_match <- dfl |>
+  inner_join(matched_ids, by = "id") |>
+  mutate(
+    koolitatud = as.integer(
+      koolituses == 1 & aasta >= koolitusaasta
+    )
+  )
+```
+
+`koolitatud` on nüüd ajas muutuv tunnus: see on 0 enne koolitust ja muutub koolituses osalenul väärtuseks 1 koolituse aastal ning jääb pärast seda 1-ks. Kontrollrühmal on see kogu perioodi jooksul 0.
+
+```{r panel-view}
+panelview(
+  palk ~ koolitatud,
+  data = dfl_match,
+  index = c("id", "aasta"),
+  pre.post = TRUE,
+  by.timing = TRUE,
+  axis.lab.angle = 90
+)
+```
+
+### Intuitsioon: `panelview()`
+
+`panelview()` aitab enne regressiooni visuaalselt kontrollida meetme ajastust. Staggered design'i korral ei alusta kõik inimesed meetmega samal aastal: meie näites saab üks rühm koolituse 2010. ja teine 2011. aastal. Joonis aitab näha, kas meetme ajastus on andmetes kodeeritud nii, nagu me eeldame.
+
+See on eriti kasulik enne dünaamilisi DiD mudeleid, sest valesti määratud esimene meetme aasta või pärast meedet uuesti nulliks muutuv tunnus võib kogu event-study tõlgenduse rikkuda.
+
+# 2. Mudel 1: konstantse mõjuga TWFE
+
+```{r model-twfe}
+m_twfe <- feols(
+  palk ~ koolitatud | id + aasta,
+  data = dfl_match,
+  weights = ~ weights,
+  cluster = ~ id
+)
+
+etable(m_twfe)
+```
+
+### Intuitsioon: `feols()` ja TWFE
+
+`feols()` hindab siin kahe fikseeritud efektiga mudeli. `| id + aasta` tähendab, et mudel kontrollib eraldi iga inimese ajas püsivate omaduste eest ning iga kalendriaasta ühiste šokkide eest. Seetõttu tuleb koolituse mõju identifitseerimine sisuliselt sellest, kas sama inimese palk muutub pärast koolitust teisiti kui kontrollrühma inimeste palk samadel aastatel.
+
+Koefitsient `koolitatud` surub kogu koolitusjärgse mõju üheks arvuks. See on mugav, kuid tugev eeldus: mudel käsitleb mõju nii, nagu see oleks pärast koolitust keskmiselt püsiv. Kui mõju tekib viitajaga või kasvab aja jooksul, võib üks koefitsient olulise dünaamika ära peita.
+
+### Tulemuse lühikokkuvõte
+
+TWFE hinnang on **0,239 tuhat eurot** ehk ligikaudu **239 eurot aastas** ning see on 5% tasemel statistiliselt oluline. Selle mudeli järgi on koolitus seotud osalenute aastapalga keskmise suurenemisega pärast koolitust, võrreldes sobitatud kontrollrühmaga. Tulemust tuleb siiski käsitleda ühe keskmise efektina, mis ei näita, kas mõju tekib kohe või alles mõne aja pärast.
+
+# 3. Mudel 2: tavapärane dünaamiline TWFE
+
+Loome sündmusaja tunnuse: `0` on koolituse aasta, `1` esimene aasta pärast koolitust jne. Koolitusega inimestele anname tehniliselt väärtuse `-1`, mis jääb võrdlusperioodiks koos koolitatud inimeste viimase koolituseelse aastaga.
+
+```{r event-time}
+dfl_match <- dfl_match |>
+  mutate(
+    aegkoolitusest = ifelse(
+      koolituses == 1,
+      aasta - koolitusaasta,
+      -1
+    ),
+    aegkoolitusest = factor(
+      aegkoolitusest,
+      levels = c(-1, -3:-2, 0:3)
+    )
+  )
+```
+
+```{r model-dynamic-twfe}
+m_twfedyn <- feols(
+  palk ~ aegkoolitusest | id + aasta,
+  data = dfl_match,
+  weights = ~ weights,
+  cluster = ~ id
+)
+
+etable(m_twfe, m_twfedyn)
+```
+
+### Intuitsioon: event-study koefitsiendid
+
+Dünaamiline mudel ei sunni koolituse mõju olema igal koolitusjärgsel aastal sama. Iga sündmusaja koefitsient näitab erinevust võrreldes võrdlusperioodiga `-1`, st viimase koolituseelse aastaga. Koolituseelsed koefitsiendid (`-3`, `-2`) on kasulikud paralleelsete trendide eeldust toetava diagnostikana: ideaalis ei tohiks enne koolitust olla selget süstemaatilist erinevust.
+
+Staggered treatment'i korral on tavapärasel TWFE event-study'l aga oluline piirang. Kui erinevad rühmad saavad meedet eri ajal, võivad mõnes võrdluses kontrollina toimida inimesed, kes on juba varem meedet saanud. Kui meetme mõju muutub ajas või erineb kohortide vahel, võib see dünaamilisi koefitsiente moonutada. Seetõttu kasutatakse keerulisemaid meetodeid.  (vt edasi Sun–Abrahami meetodit).
+
+### Tulemuse lühikokkuvõte
+
+Koolituseelsed hinnangud on väikesed ja statistiliselt ebaolulised, mis ei anna selget märki erinevatest trendidest enne koolitust. Koolituse aastal on hinnang samuti nullilähedane. Esimesel, teisel ja kolmandal koolitusjärgsel aastal on hinnangud vastavalt umbes **0,411**, **0,550** ja **0,714 tuhat eurot**, mis viitab sellele, et mõju tekib pigem viitajaga ja suureneb pärast koolitust. Seda mustrit ei tohiks siiski staggered treatment'i tõttu tõlgendada lõpliku dünaamilise põhjusliku mõjuna.
+
+# 4. Mudel 3: Sun–Abrahami dünaamiline hinnang
+
+Sun–Abrahami meetod on mõeldud just staggered treatment'i olukorraks. See arvestab eraldi kohorte ning väldib tavapärase TWFE event-study problemaatilisi juba-meetmes osalenud versus hiljem-osalenud võrdlusi.
+
+```{r model-sunab}
+m_dynamic <- feols(
+  palk ~ sunab(
+    koolitusaasta,
+    aasta,
+    ref.p = -1
+  ) | id + aasta,
+  data = dfl_match,
+  weights = ~ weights,
+  cluster = ~ id
+)
+
+summary(m_dynamic)
+```
+
+### Intuitsioon: `sunab()`
+
+`sunab(koolitusaasta, aasta)` loob sisuliselt kohordi × sündmusaja mõjud. Kõigepealt võrreldakse näiteks 2010. aastal koolitatud inimesi sobiva kontrollrühmaga nende sündmusaja lõikes ning eraldi tehakse sama 2011. aastal koolitatutega. Seejärel agregeeritakse need kohordispetsiifilised mõjud sündmusaja järgi.
+
+Oluline erinevus tavapärasest TWFE event-study'st on see, et hinnang ei pea kasutama juba meetmes osalenud kohorti teise meetme kohordi kontrollina. `ref.p = -1` tähendab, et võrdlusperioodiks on viimane aasta enne koolitust. Seega saab koefitsiente tõlgendada kui mõju võrreldes viimase koolituseelse aastaga.
+
+### Tulemuse lühikokkuvõte
+
+Ka Sun–Abrahami mudelis on koolituseelsed koefitsiendid statistiliselt ebaolulised. Koolituse aasta mõju on umbes **0,084 tuhat eurot** ja samuti ebaoluline. Esimesel, teisel ja kolmandal koolitusjärgsel aastal on mõju vastavalt umbes **0,650**, **0,604** ja **0,705 tuhat eurot**, kõik statistiliselt olulised. Seega toetab see mudel järeldust, et koolituse mõju palgale ei teki kohe, vaid ilmneb eelkõige alates esimesest koolitusjärgsest aastast.
+
+## Mudelite võrdlus ja joonis
+
+```{r compare-models}
+etable(m_twfe, m_twfedyn, m_dynamic)
+
+iplot(
+  m_dynamic,
+  ref.line = 0,
+  xlab = "Aastad koolitusest",
+  ylab = "Mõju palgale",
+  main = "Koolituse mõju palgale"
+)
+```
+
+`iplot()` on `fixest` paketis mugav viis event-study koefitsientide ja usaldusvahemike joonistamiseks. Graafikult on dünaamikat tavaliselt lihtsam lugeda kui regressioonitabelist: enne meedet peaksid hinnangud olema nulli lähedal ning pärast meedet näeme, millal mõju tekib ja kuidas see ajas muutub.
+
+## Sun–Abrahami keskmine ATT
+
+```{r model-sunab-att}
+m_att <- feols(
+  palk ~ sunab(
+    koolitusaasta,
+    aasta,
+    att = TRUE
+  ) | id + aasta,
+  data = dfl_match,
+  weights = ~ weights,
+  cluster = ~ id
+)
+
+summary(m_att)
+```
+
+### Intuitsioon: agregeeritud ATT
+
+Dünaamilised koefitsiendid vastavad küsimusele „kuidas mõju muutub ajas pärast koolitust?“. Sageli tahame lisaks ühte kokkuvõtvat arvu: kui suur on keskmine mõju kõigi meetmes osalenud inimeste ja kõigi koolitusjärgsete perioodide peale kokku. `att = TRUE` palub Sun–Abrahami kohordispetsiifilised mõjud selliseks keskmiseks ATT-ks agregeerida.
+
+Seda arvu on lihtsam näiteks poliitikakokkuvõttes esitada, kuid see peidab dünaamika. Seetõttu on hea tava näidata kõrvuti nii keskmist ATT-d kui ka event-study joonist.
+
+### Tulemuse lühikokkuvõte
+
+Keskmine Sun–Abrahami ATT on umbes **0,484 tuhat eurot** ehk **484 eurot aastas** ning on statistiliselt oluline. See on suurem kui lihtsa konstantse mõjuga TWFE hinnang 0,239. Erinevus näitab, et staggered treatment'i ja ajas muutuva mõju korral võib üks tavapärane TWFE koefitsient anda teistsuguse kokkuvõtte kui kohordipõhiste mõjude korrektne agregeerimine.
+
+# 5. Callaway–Sant'Anna meetod
+
+Callaway–Sant'Anna lähenemine alustab kõige detailsemast objektist: **ATT(g,t)** ehk mõju konkreetsele meetmes osalenud kohordile `g` konkreetsel kalendriaastal `t`. Seejärel saab neid hinnanguid agregeerida mitmel eri viisil.
+
+```{r model-cs-group-time}
+att_gr <- att_gt(
+  yname = "palk",
+  tname = "aasta",
+  idname = "id",
+  gname = "koolitusaasta",
+  xformla = ~ 1,
+  data = dfl_match,
+  weightsname = "weights",
+  panel = TRUE,
+  control_group = "nevertreated",
+  est_method = "dr"
+)
+
+summary(att_gr)
+```
+
+### Intuitsioon: `att_gt()`
+
+`att_gt()` hindab mõju eraldi iga meetme osaleva kohordi ja kalendriaasta kombinatsiooni jaoks. Näiteks saab 2010. aastal koolitatud rühmal olla 2011. aastal üks mõju ja 2012. aastal teine mõju. Kontrollrühmaks määrame siin selgelt `nevertreated`, st inimesed, kes ei saanud koolitust ühelgi vaatlusperioodil.
+
+Selline ülesehitus väldib vajadust suruda kogu informatsioon kohe ühte TWFE koefitsienti. Meetod teeb esmalt sobivad 2×2 DiD võrdlused ja alles seejärel agregeerib need vastavalt uurimisküsimusele. `est_method = "dr"` kasutab doubly robust DiD hinnangut; kuna `xformla = ~ 1`, ei lisa me selles etapis uusi selgitavaid tegureid ning kasutame varem tehtud sobitamise kaale.
+
+### Tulemuse lühikokkuvõte
+
+2010. aasta kohordi puhul on mõju alates 2011. aastast selgelt positiivne: hinnangud on ligikaudu **0,838**, **0,966** ja **0,705 tuhat eurot** aastatel 2011–2013. 2011. aasta kohordi hinnangud on väiksemad ja simuleeritud usaldusvahemiku järgi statistiliselt ebaolulised. Paralleelsete trendide ühise pre-testi p-väärtus on umbes **0,34**, mistõttu andmed ei anna põhjust paralleelsete trendide eeldust enne meedet tagasi lükata.
+
+## Keskmine efekt
+
+```{r model-cs-simple}
+overall_att <- aggte(att_gr, type = "simple")
+summary(overall_att)
+```
+
+### Intuitsioon: `aggte(..., type = "simple")`
+
+`aggte()` võtab `att_gt()` loodud rühma- ja ajaspetsiifilised mõjud ning teeb neist uurimisküsimusele sobiva kokkuvõtte. `type = "simple"` annab ühe üldise ATT: kui suur on keskmine mõju meetme osalenud inimestele kõigi meetmejärgsete kohordi-aasta kombinatsioonide peale kokku.
+
+See on kõige lähem vaste küsimusele „mis oli koolituse keskmine mõju?“. 
+Samas ei näita see, millal mõju tekkis ega kas mõju oli eri kohortides erinev.
+
+### Tulemuse lühikokkuvõte
+
+Callaway–Sant'Anna üldine ATT on **0,484 tuhat eurot**, 95% usaldusvahemikuga ligikaudu **0,241 kuni 0,727**. See on sisuliselt sama kui Sun–Abrahami agregeeritud ATT, mis on hea sisuline kontroll: kaks staggered treatment'i jaoks sobivat meetodit annavad siin keskmise mõju kohta väga sarnase tulemuse.
+
+## Dünaamiline mõju sündmusaja järgi
+
+```{r model-cs-dynamic}
+dyn_att <- aggte(att_gr, type = "dynamic")
+summary(dyn_att)
+```
+
+### Intuitsioon: `aggte(..., type = "dynamic")`
+
+`type = "dynamic"` rühmitab ATT(g,t) hinnangud selle järgi, mitu aastat on koolitusest möödunud. Seega ühendatakse näiteks kõik kohordid nende esimesel koolitusjärgsel aastal üheks sündmusaja `+1` hinnanguks. See on Callaway–Sant'Anna event-study versioon.
+
+Dünaamiline agregeerimine on eriti kasulik kahe küsimuse jaoks: kas enne meedet oli näha erinevaid trende ning kui kiiresti meetme mõju pärast ravi algust tekib. Nagu Sun–Abrahami puhul, on oluline vaadata nii koolituseelseid kui ka -järgseid koefitsiente.
+
+### Tulemuse lühikokkuvõte
+
+Sündmusajal `0` on mõju umbes **0,084 tuhat eurot** ja statistiliselt ebaoluline. Esimesel, teisel ja kolmandal koolitusjärgsel aastal on mõjud ligikaudu **0,650**, **0,604** ja **0,705 tuhat eurot** ning kõik on statistiliselt olulised. Dünaamiline muster on praktiliselt sama Sun–Abrahami mudeliga: mõju tekib viitajaga ja püsib järgmiste aastate jooksul positiivne.
+
+## Mõju kalendriaja järgi
+
+```{r model-cs-calendar}
+cal_att <- aggte(att_gr, type = "calendar")
+summary(cal_att)
+```
+
+### Intuitsioon: `aggte(..., type = "calendar")`
+
+`type = "calendar"` vastab teistsugusele küsimusele kui event-study: selle asemel, et küsida „mitu aastat pärast meedet“, küsime „kui suur oli meetme mõju konkreetsel kalendriaastal?“. Kõik selleks aastaks juba meetmes osalenud kohordid agregeeritakse vastava aasta hinnangusse.
+
+Kalendriaja agregeerimine võib olla kasulik siis, kui majanduskeskkond või programmi rakendamine muutub aastati. Näiteks võib sama koolitusprogramm anda majanduslanguse ajal teistsuguse tulemuse kui kiire palgakasvu perioodil.
+
+### Tulemuse lühikokkuvõte
+
+Kalendriaja järgi agregeeritud keskmine ATT on umbes **0,410 tuhat eurot**. 2010. aasta hinnang on negatiivne, kuid ebaoluline; 2011., 2012. ja 2013. aasta mõjud on vastavalt umbes **0,588**, **0,717** ja **0,468 tuhat eurot** ning statistiliselt olulised. See kinnitab üldpilti, et positiivne mõju on nähtav peamiselt pärast esimest koolitusaastat.
+
+# Kokkuvõte
+
+Selles näites annavad staggered treatment'i jaoks sobivad Sun–Abrahami ja Callaway–Sant'Anna meetodid väga sarnase tulemuse. Keskmine ATT on umbes **0,484 tuhat eurot aastas**, kuid event-study näitab, et mõju ei teki kohe koolituse aastal. Positiivne mõju ilmneb peamiselt alates esimesest koolitusjärgsest aastast ning jääb järgmisteks aastateks suurusjärku 0,6–0,7 tuhat eurot aastas.
+
+Praktikumi peamineõppetund on, et staggered treatment'i korral ei piisa alati tavapärasest TWFE mudelist. Kui mõju võib ajas muutuda, on mõistlik hinnata kohordi- ja ajaspetsiifilisi mõjusid ning kasutada nende korrektseks agregeerimiseks Sun–Abrahami või Callaway–Sant'Anna meetodit.
+
+
+# Soovi korral:
+
+Kui jääb aega üle, võite uurida kellele oli koolituse mõju suurim: koolituse hetkel hõivatutele (seisund = 1), töötutele (seisund = 2) või mitteaktiivsetele (seisund = 3)
+
+
+# Viited:
+
+Callaway, Brantly and Pedro H.C. Sant'Anna.  "Difference-in-Differences with Multiple Time Periods." Journal of Econometrics, Vol. 225, No. 2, pp. 200-230, 2021. <https://doi.org/10.1016/j.jeconom.2020.12.001>, <https://arxiv.org/abs/1803.09015> 
+
+Liyang Sun, Sarah Abraham, "Estimating dynamic treatment effects in event studies with heterogeneous treatment effects", Journal of Econometrics,
+Volume 225, Issue 2, 2021, Pages 175-199, https://doi.org/10.1016/j.jeconom.2020.09.006.
+(https://www.sciencedirect.com/science/article/pii/S030440762030378X)
+
